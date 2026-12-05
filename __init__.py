@@ -132,7 +132,14 @@ _plaintext_bearer_warned = False
 
 
 def _env(name: str, default: str = "") -> str:
-    return os.environ.get(name, default).strip()
+    # Local patch: under multiplex os.environ holds the launch profile, and a named profile own .env
+    # exists only in its secret scope, so a per-profile MEMINI_NAMESPACE would be silently ignored.
+    try:
+        from agent.secret_scope import get_secret
+        value = get_secret(name)
+    except Exception:
+        value = None
+    return (value or os.environ.get(name, default)).strip()
 
 
 def _base_url() -> str:
@@ -594,6 +601,34 @@ def _request_timeout() -> float:
     return _REQUEST_TIMEOUT_MS / 1000.0
 
 
+def _cron_jobs(hermes_home: str) -> list:
+    try:
+        data = json.loads((Path(hermes_home) / "cron" / "jobs.json").read_text())
+        return [j for j in (data.get("jobs", data) if isinstance(data, dict) else data) if j.get("prompt")]
+    except Exception:
+        return []
+
+
+def _cron_job_query(hermes_home: str, session_id: str, session_title: str = "") -> str:
+    """name + prompt of the cron job behind session cron_<jobid>_<ts>, from the profile's jobs.json:
+    the job's own words, without the preamble and run context Hermes wraps around them. Since v0.22.3 some
+    cron runs get a local-<hash> session id instead; those carry the title "<job name> · <time>" once set."""
+    job_id = session_id.split("_")[1] if session_id.startswith("cron_") else None
+    job_name = None if job_id else session_title.split(" · ")[0].strip()
+    for job in _cron_jobs(hermes_home):
+        if (job_id and job.get("id") == job_id) or (job_name and job.get("name") == job_name):
+            return f"{job.get('name', '')}: {job['prompt']}"[:1500]
+    return ""
+
+
+def _cron_job_query_from_text(hermes_home: str, text: str) -> str:
+    """The same query, for a local-<hash> cron session whose title is not set yet at initialize: the first
+    prompt carries the job's prompt verbatim, so match on its opening (longest prompt wins)."""
+    hits = [j for j in _cron_jobs(hermes_home) if j["prompt"].strip()[:200] in text]
+    job = max(hits, key=lambda j: len(j["prompt"]), default=None)
+    return f"{job.get('name', '')}: {job['prompt']}"[:1500] if job else ""
+
+
 def _labels_env(name: str = "MEMINI_INJECT_LABELS") -> set[str]:
     """Parse MEMINI_INJECT_LABELS into a set of enabled labels (tier,
     confidence, age). Empty/unset returns an empty set — formatting then emits
@@ -1051,6 +1086,22 @@ class MeminiMemoryProvider(MemoryProvider):
             settings["capture"] if isinstance(settings.get("capture"), bool) else True
         )
 
+        # Local patch: Hermes wraps a cron job's prompt in a preamble and run context, and the plugin recalled on
+        # that whole message: every job got the same hub memory plus auto-extracted noise, and long contexts
+        # overflowed the server's 4,000-char embed limit. Recall from the job's own prompt instead, curated
+        # tiers only (see _recall_body); a job whose prompt is unknown gets no recall.
+        self._cron_query = ""
+        self._cron_home = ""  # set while a cron job still has to be identified from its first prompt
+        agent_context = kwargs.get("agent_context", "primary")
+        if agent_context == "cron":
+            home = kwargs.get("hermes_home") or ""
+            self._cron_query = _cron_job_query(home, session_id, kwargs.get("session_title") or "")
+            if not self._cron_query and not session_id.startswith("cron_"):
+                self._cron_home = home  # local-<hash> session, no title yet: resolved in prefetch
+            self._recall_enabled = self._recall_enabled and bool(self._cron_query or self._cron_home)
+        elif agent_context != "primary":
+            self._recall_enabled = False
+
         self._labels = _labels_env()
 
     def _call(self, path: str, body: dict | None, method: str = "POST") -> dict | None:
@@ -1168,6 +1219,8 @@ class MeminiMemoryProvider(MemoryProvider):
         # Exclude this session's own captured turns: they're still in the live
         # transcript, so recalling them just echoes the conversation back a turn
         # behind. Captures from other (past) sessions are still recalled.
+        if self._cron_query:
+            query = self._cron_query
         body: dict = {"query": query, "limit": self._recall_limit}
         # inject_recall_min_score floors the FINAL composite score server-side
         # via min_rank_score (not the fused-scale min_score), matching the Claude
@@ -1178,6 +1231,10 @@ class MeminiMemoryProvider(MemoryProvider):
             body["min_rank_score"] = self._recall_min_score
         if self._session_id:
             body["exclude_metadata"] = {"session_id": self._session_id}
+        if self._cron_query:
+            # standing rules only: episodic digests and auto-extracted (source=extract) task text are noise here
+            body["tiers"] = ["semantic", "procedural"]
+            body["exclude_metadata"] = {"source": "extract"}
         # And exclude what this conversation already carries — memories a prior
         # prefetch injected or the model pulled via the recall/briefing tools —
         # so the limit is spent on hits the context does not yet hold. Only
@@ -1266,8 +1323,15 @@ class MeminiMemoryProvider(MemoryProvider):
         # can turn it off (see initialize) -- there is no local env toggle.
         if not self._recall_enabled or not query.strip():
             return ""
+        if self._cron_home:  # first prompt of a local-<hash> cron session (see initialize)
+            self._cron_query, self._cron_home = _cron_job_query_from_text(self._cron_home, query), ""
+            if not self._cron_query:
+                self._recall_enabled = False  # unknown job: no recall, as before
+                return ""
         body = self._recall_body(query)
         body["source"] = "prompt"
+        # Local patch: automatic injection must not count as an access (it slid expiry on stale digests).
+        body["reinforce"] = False
         result = self._call("/v1/search", body)
         # Newer-than-server optional fields (min_rank_score, exclude_ids): an
         # older server 400s the whole request on the unknown field, and _call
@@ -1362,8 +1426,8 @@ class MeminiMemoryProvider(MemoryProvider):
         # content. Tier is omitted so the server classifies it (a decision or
         # preference lands durable, chatter stays episodic) rather than forcing
         # everything to semantic.
-        if not self._capture_enabled:
-            return
+        # Local patch: mirror even when the server turns `capture` off. capture is off server-wide to keep chat
+        # turns out of the store (sync_turn still honours it); these are entries Hermes itself chose to keep.
         if action in ("add", "replace") and content.strip():
             # Sent whole. This used to cut at 4000 characters, which had no
             # counterpart anywhere: the server stores content as unbounded text,
@@ -1517,7 +1581,7 @@ class MeminiMemoryProvider(MemoryProvider):
                             "enum": list(VALID_TIERS),
                             "description": "semantic=durable knowledge, procedural=how-to, "
                             "episodic=what happened, working=transient "
-                            "(omit to let the server classify from the content)",
+                            "(default semantic)",
                         },
                         "tags": {
                             "type": "array",
@@ -1687,14 +1751,13 @@ class MeminiMemoryProvider(MemoryProvider):
             return json.dumps({"memories": items})
 
         if name == "memory_remember":
-            # No client-side tier default: send tier only when the caller gave a
-            # valid one, else omit it so the server classifies the content.
+            # Local patch: default to semantic. The server files an untiered write in working,
+            # which expires within days (seen 2026-11-06), so saves would silently vanish.
             body: dict = {"content": args["content"]}
             if args.get("id"):  # POST /v1/memories upserts by id
                 body["id"] = args["id"]
             tier = args.get("tier")
-            if tier in VALID_TIERS:
-                body["tier"] = tier
+            body["tier"] = tier if tier in VALID_TIERS else "semantic"
             if args.get("tags"):
                 body["tags"] = args["tags"]
             if args.get("category"):
